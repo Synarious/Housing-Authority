@@ -1,0 +1,1530 @@
+-- Housing Authority: Neighborhood Roster Addon
+-- Displays a list of players currently in your guild neighborhood
+
+local ADDON_NAME = "HousingAuthority"
+local HA = {}
+_G[ADDON_NAME] = HA
+
+-- Debug mode
+local DEBUG_MODE = true  -- ENABLED FOR TROUBLESHOOTING
+local function DebugPrint(...)
+    if DEBUG_MODE then
+        print("|cffff9900[HA Debug]|r", ...)
+    end
+end
+
+-- Always print errors regardless of debug mode
+local function ErrorPrint(...)
+    print("|cffff0000[HA ERROR]|r", ...)
+end
+
+-- Initialize saved variables
+HousingAuthorityDB = HousingAuthorityDB or {
+    framePosition = {},
+    frameSize = { width = 520, height = 550 },
+    showEmptyPlots = false,
+    savedPlots = {},  -- {[neighborhoodGUID] = {plots = {[plotKey] = plotData}, lastUpdate = timestamp, name = string}}
+    selectedNeighborhood = nil,
+    messageLog = {},
+    maxLogMessages = 100,
+    hiddenNeighborhoods = {},  -- {[neighborhoodGUID] = true} - neighborhoods to exclude from logging
+    logToChat = true,  -- whether to show change messages in chat
+    cachedRoster = {}  -- {[neighborhoodGUID] = {residents = {[plotID] = residentData}, lastUpdate = timestamp}}
+}
+
+-- Helper function to create a unique key for a plot (plotID + subdivision)
+-- This ensures plot #1 subdivision 0 is different from plot #1 subdivision 1
+local function GetPlotKey(plotID, subdivision)
+    -- Normalize subdivision: nil, "", and 0 all become "0"
+    -- This ensures consistent keys across saves/loads
+    local subKey = "0"
+    if subdivision ~= nil and subdivision ~= "" then
+        subKey = tostring(subdivision)
+    end
+    return string.format("%d|%s", plotID or 0, subKey)
+end
+
+-- Roster data
+local rosterData = {}
+local allPlotData = {}
+local neighborhoodInfo = {}
+local neighborhoodList = {}  -- List of neighborhoods player is part of
+local currentNeighborhoodID = nil
+
+-- Constants
+local ROW_HEIGHT = 20
+local COLUMN_WIDTHS = { 80, 200, 100 } -- Plot/Subdivision, Name, Move Date
+local MESSAGE_FRAME_HEIGHT = 100
+
+-- Right-click menu
+local playerDropdown
+
+-- Create the right-click dropdown menu
+local function CreatePlayerDropdown()
+    playerDropdown = CreateFrame("Frame", "HousingAuthorityPlayerDropdown", UIParent, "UIDropDownMenuTemplate")
+end
+
+local function ShowPlayerDropdown(playerName, plotIndex)
+    if not playerDropdown then
+        CreatePlayerDropdown()
+    end
+    
+    local menu = {
+        { text = playerName, isTitle = true, notCheckable = true },
+        { text = "Whisper", notCheckable = true, func = function()
+            ChatFrame_OpenChat("/w " .. playerName .. " ")
+        end },
+        { text = "Invite", notCheckable = true, func = function()
+            InviteUnit(playerName)
+        end },
+        { text = "Who", notCheckable = true, func = function()
+            SendWho(playerName)
+        end },
+    }
+    
+    -- Add guild-specific options if in same guild
+    if IsInGuild() then
+        table.insert(menu, { text = "View Guild Profile", notCheckable = true, func = function()
+            GuildRoster()
+        end })
+    end
+    
+    table.insert(menu, { text = "Copy Name", notCheckable = true, func = function()
+        local editBox = ChatFrame1EditBox
+        if editBox then
+            editBox:SetText(playerName)
+            editBox:HighlightText()
+            editBox:Show()
+            editBox:SetFocus()
+        end
+    end })
+    
+    table.insert(menu, { text = "Cancel", notCheckable = true, func = function() end })
+    
+    EasyMenu(menu, playerDropdown, "cursor", 0, 0, "MENU")
+end
+
+-- Log a message and optionally show in chat
+local function LogMessage(message, showInChat)
+    local timestamp = date("%H:%M:%S")
+    local fullMessage = string.format("[%s] %s", timestamp, message)
+    
+    -- Add to message log
+    table.insert(HousingAuthorityDB.messageLog, fullMessage)
+    
+    -- Trim log if too large
+    while #HousingAuthorityDB.messageLog > HousingAuthorityDB.maxLogMessages do
+        table.remove(HousingAuthorityDB.messageLog, 1)
+    end
+    
+    -- Update message frame if it exists
+    if HA.mainFrame and HA.mainFrame.messageEditBox then
+        HA:UpdateMessageFrame()
+    end
+    
+    -- Show in chat
+    if showInChat then
+        print("|cff00ff00[HA]|r " .. message)
+    end
+end
+
+-- Compare plots and detect changes
+-- oldPlots and newPlots are tables keyed by plotKey (plotID:subdivision)
+local function ComparePlots(oldPlots, newPlots, neighborhoodName, neighborhoodID)
+    DebugPrint("ComparePlots called, neighborhoodName:", neighborhoodName or "nil")
+    
+    if not oldPlots or not next(oldPlots) then
+        DebugPrint("ComparePlots: No old plots, skipping comparison")
+        return  -- First time loading, no comparison
+    end
+    
+    -- Check if this neighborhood is hidden from logging
+    if neighborhoodID and HousingAuthorityDB.hiddenNeighborhoods[neighborhoodID] then
+        DebugPrint("ComparePlots: Neighborhood hidden from logging")
+        return
+    end
+    
+    local changes = {}
+    local processedKeys = {}
+    
+    -- Check for new occupants and changes in new plots
+    for plotKey, newPlot in pairs(newPlots) do
+        processedKeys[plotKey] = true
+        local oldPlot = oldPlots[plotKey]
+        
+        if newPlot.ownerName then
+            if not oldPlot or not oldPlot.ownerName then
+                -- New occupant
+                table.insert(changes, {
+                    type = "new",
+                    plotID = newPlot.plotID,
+                    subdivision = newPlot.subdivision,
+                    ownerName = newPlot.ownerName,
+                    neighborhoodName = neighborhoodName
+                })
+                DebugPrint("CHANGE DETECTED: New occupant on plot", newPlot.plotID, ":", newPlot.ownerName)
+            elseif oldPlot.ownerName ~= newPlot.ownerName then
+                -- Owner changed
+                table.insert(changes, {
+                    type = "changed",
+                    plotID = newPlot.plotID,
+                    subdivision = newPlot.subdivision,
+                    oldOwner = oldPlot.ownerName,
+                    newOwner = newPlot.ownerName,
+                    neighborhoodName = neighborhoodName
+                })
+                DebugPrint("CHANGE DETECTED: Owner changed on plot", newPlot.plotID, "from", oldPlot.ownerName, "to", newPlot.ownerName)
+            end
+        end
+    end
+    
+    -- Check for vacated plots (in old but not in new, or owner removed)
+    for plotKey, oldPlot in pairs(oldPlots) do
+        if oldPlot.ownerName then
+            local newPlot = newPlots[plotKey]
+            if not newPlot or not newPlot.ownerName then
+                -- Plot vacated
+                table.insert(changes, {
+                    type = "vacated",
+                    plotID = oldPlot.plotID,
+                    subdivision = oldPlot.subdivision,
+                    oldOwner = oldPlot.ownerName,
+                    neighborhoodName = neighborhoodName
+                })
+                DebugPrint("CHANGE DETECTED: Plot vacated", oldPlot.plotID, "by", oldPlot.ownerName)
+            end
+        end
+    end
+    
+    -- Report changes
+    DebugPrint("ComparePlots: Found", #changes, "changes")
+    
+    local showInChat = HousingAuthorityDB.logToChat
+    for _, change in ipairs(changes) do
+        DebugPrint("  Change:", change.type, "plot:", change.plotID, "owner:", change.ownerName or change.oldOwner or "?")
+        
+        local msg
+        local neighborhoodText = change.neighborhoodName or "Unknown"
+        
+        -- Format plot info: "Plot #12" or "Plot #12 / A" with subdivision
+        local plotText = string.format("Plot #%d", change.plotID or 0)
+        if change.subdivision and change.subdivision ~= "" then
+            plotText = plotText .. " / " .. tostring(change.subdivision)
+        end
+        
+        if change.type == "new" then
+            msg = string.format("|cffffd100[%s]|r | |cff00ff00%s|r has built home | |cffffffff%s|r", 
+                neighborhoodText, change.ownerName, plotText)
+        elseif change.type == "changed" then
+            msg = string.format("|cffffd100[%s]|r | |cffff6600%s|r left, |cff00ff00%s|r moved in | |cffffffff%s|r",
+                neighborhoodText, change.oldOwner, change.newOwner, plotText)
+        elseif change.type == "vacated" then
+            msg = string.format("|cffffd100[%s]|r | |cffff0000%s|r removed their home | |cffffffff%s|r",
+                neighborhoodText, change.oldOwner, plotText)
+        end
+        
+        if msg then
+            LogMessage(msg, showInChat)
+        end
+    end
+end
+
+-- Save current plot data using composite key (plotID:subdivision)
+-- Preserves moveInDate for existing residents, sets it for new ones
+local function SavePlotData(neighborhoodID, plots, neighborhoodName)
+    if not neighborhoodID then return end
+    
+    -- Get existing saved data to preserve move-in dates
+    local existingSaved = HousingAuthorityDB.savedPlots[neighborhoodID]
+    local existingPlots = existingSaved and existingSaved.plots or {}
+    
+    -- Create a keyed copy for storage (key = plotID:subdivision)
+    local savedPlots = {}
+    for _, plot in ipairs(plots) do
+        local plotID = plot.plotIndex or plot.plotID
+        local plotKey = GetPlotKey(plotID, plot.subdivision)
+        local existingPlot = existingPlots[plotKey]
+        
+        -- Determine move-in date
+        local moveInDate = nil
+        if plot.ownerName then
+            if existingPlot and existingPlot.ownerName == plot.ownerName then
+                -- Same owner, preserve existing move-in date
+                moveInDate = existingPlot.moveInDate
+            else
+                -- New owner or first time seeing this owner, set current time
+                moveInDate = time()
+            end
+        end
+        
+        savedPlots[plotKey] = {
+            plotID = plotID,
+            ownerName = plot.ownerName,
+            subdivision = plot.subdivision,
+            moveInDate = moveInDate
+        }
+    end
+    
+    HousingAuthorityDB.savedPlots[neighborhoodID] = {
+        plots = savedPlots,
+        lastUpdate = time(),
+        name = neighborhoodName or "Unknown"
+    }
+end
+
+-- Get saved plots in the new keyed format (handles migration from old array format)
+local function GetSavedPlots(neighborhoodID)
+    if not neighborhoodID then return nil end
+    
+    local saved = HousingAuthorityDB.savedPlots[neighborhoodID]
+    if not saved or not saved.plots then return nil end
+    
+    -- Check if it's the old array format and migrate
+    if saved.plots[1] ~= nil then
+        -- Old format - migrate to new keyed format
+        local newPlots = {}
+        for _, plot in ipairs(saved.plots) do
+            local plotKey = GetPlotKey(plot.plotID, plot.subdivision)
+            newPlots[plotKey] = plot
+        end
+        saved.plots = newPlots
+        HousingAuthorityDB.savedPlots[neighborhoodID] = saved
+    end
+    
+    -- Migrate old keys with empty subdivision to new format (e.g., "20|" -> "20|0")
+    local needsMigration = false
+    local migratedPlots = {}
+    for plotKey, plotData in pairs(saved.plots) do
+        -- Check if key ends with "|" (old empty subdivision format)
+        if plotKey:match("|$") then
+            needsMigration = true
+            local newKey = GetPlotKey(plotData.plotID, plotData.subdivision)
+            migratedPlots[newKey] = plotData
+        else
+            migratedPlots[plotKey] = plotData
+        end
+    end
+    
+    if needsMigration then
+        DebugPrint("Migrating old plot keys to new format")
+        saved.plots = migratedPlots
+        HousingAuthorityDB.savedPlots[neighborhoodID] = saved
+    end
+    
+    return saved.plots
+end
+
+-- Update message frame display
+function HA:UpdateMessageFrame()
+    if not self.mainFrame or not self.mainFrame.messageEditBox then return end
+    
+    local text = ""
+    for _, msg in ipairs(HousingAuthorityDB.messageLog) do
+        text = text .. msg .. "\n"
+    end
+    
+    self.mainFrame.messageEditBox:SetText(text)
+    -- Scroll to bottom
+    C_Timer.After(0.05, function()
+        if self.mainFrame and self.mainFrame.messageScrollFrame then
+            self.mainFrame.messageScrollFrame:SetVerticalScroll(
+                self.mainFrame.messageScrollFrame:GetVerticalScrollRange()
+            )
+        end
+    end)
+end
+
+-- Create the main frame
+local function CreateMainFrame()
+    local frame = CreateFrame("Frame", "HousingAuthorityFrame", UIParent, "BasicFrameTemplateWithInset")
+    frame:SetSize(HousingAuthorityDB.frameSize.width, HousingAuthorityDB.frameSize.height)
+    frame:SetPoint("CENTER", UIParent, "CENTER")
+    frame:SetMovable(true)
+    frame:EnableMouse(true)
+    frame:RegisterForDrag("LeftButton")
+    frame:SetScript("OnDragStart", frame.StartMoving)
+    frame:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        local point, _, _, x, y = self:GetPoint()
+        HousingAuthorityDB.framePosition = {point = point, x = x, y = y}
+    end)
+    frame:SetClampedToScreen(true)
+    frame:Hide()
+    
+    -- Title
+    frame.title = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    frame.title:SetPoint("TOP", frame.TitleBg, "TOP", 0, -3)
+    frame.title:SetText("Neighborhood Roster")
+    
+    -- Neighborhood dropdown
+    frame.neighborhoodDropdown = CreateFrame("Frame", "HousingAuthorityNeighborhoodDropdown", frame, "UIDropDownMenuTemplate")
+    frame.neighborhoodDropdown:SetPoint("TOPLEFT", frame, "TOPLEFT", -5, -25)
+    UIDropDownMenu_SetWidth(frame.neighborhoodDropdown, 200)
+    UIDropDownMenu_SetText(frame.neighborhoodDropdown, "Select Neighborhood")
+    
+    UIDropDownMenu_Initialize(frame.neighborhoodDropdown, function(self, level)
+        local info = UIDropDownMenu_CreateInfo()
+        
+        if #neighborhoodList == 0 then
+            info.text = "No neighborhoods available"
+            info.disabled = true
+            info.notCheckable = true
+            UIDropDownMenu_AddButton(info)
+            return
+        end
+        
+        for _, neighborhood in ipairs(neighborhoodList) do
+            info.text = neighborhood.name or ("Neighborhood " .. (neighborhood.neighborhoodID or "?"))
+            info.value = neighborhood.neighborhoodID
+            info.checked = (currentNeighborhoodID == neighborhood.neighborhoodID)
+            info.func = function(self)
+                currentNeighborhoodID = self.value
+                HousingAuthorityDB.selectedNeighborhood = self.value
+                UIDropDownMenu_SetText(frame.neighborhoodDropdown, self:GetText())
+                HA:RefreshRoster()
+            end
+            UIDropDownMenu_AddButton(info)
+        end
+    end)
+    
+    -- Neighborhood info display
+    frame.infoText = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    frame.infoText:SetPoint("TOPLEFT", frame, "TOPLEFT", 15, -55)
+    frame.infoText:SetJustifyH("LEFT")
+    frame.infoText:SetText("Loading neighborhood info...")
+    
+    -- Show Empty Plots checkbox
+    frame.showEmptyCheckbox = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
+    frame.showEmptyCheckbox:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -80, -51)
+    frame.showEmptyCheckbox:SetSize(24, 24)
+    frame.showEmptyCheckbox:SetChecked(HousingAuthorityDB.showEmptyPlots)
+    frame.showEmptyCheckbox:SetScript("OnClick", function(self)
+        HousingAuthorityDB.showEmptyPlots = self:GetChecked()
+        HA:UpdateRosterDisplay()
+    end)
+    
+    frame.showEmptyLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    frame.showEmptyLabel:SetPoint("LEFT", frame.showEmptyCheckbox, "RIGHT", 2, 0)
+    frame.showEmptyLabel:SetText("Show Empty")
+    
+    -- Column headers
+    local headerY = -75
+    frame.headers = {}
+    
+    local headers = {"Plot", "Name", "Scanned"}
+    local xOffset = 15
+    for i, headerText in ipairs(headers) do
+        local header = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        header:SetPoint("TOPLEFT", frame, "TOPLEFT", xOffset, headerY)
+        header:SetText(headerText)
+        header:SetTextColor(1, 0.82, 0)
+        frame.headers[i] = header
+        xOffset = xOffset + COLUMN_WIDTHS[i]
+    end
+    
+    -- Header separator line
+    local headerLine = frame:CreateTexture(nil, "ARTWORK")
+    headerLine:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, headerY - 12)
+    headerLine:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -30, headerY - 12)
+    headerLine:SetHeight(1)
+    headerLine:SetColorTexture(0.5, 0.5, 0.5, 0.5)
+    
+    -- Scroll frame for roster (adjusted to leave room for message frame)
+    local scrollFrame = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+    scrollFrame:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, headerY - 15)
+    scrollFrame:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, 45 + MESSAGE_FRAME_HEIGHT + 10)
+    
+    local scrollChild = CreateFrame("Frame", nil, scrollFrame)
+    scrollChild:SetSize(scrollFrame:GetWidth(), 1)
+    scrollFrame:SetScrollChild(scrollChild)
+    frame.scrollChild = scrollChild
+    frame.scrollFrame = scrollFrame
+    
+    -- Separator before message frame
+    local msgSeparator = frame:CreateTexture(nil, "ARTWORK")
+    msgSeparator:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 10, 45 + MESSAGE_FRAME_HEIGHT + 5)
+    msgSeparator:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, 45 + MESSAGE_FRAME_HEIGHT + 5)
+    msgSeparator:SetHeight(1)
+    msgSeparator:SetColorTexture(0.5, 0.5, 0.5, 0.5)
+    
+    -- Message log label
+    local msgLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    msgLabel:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 15, 45 + MESSAGE_FRAME_HEIGHT - 5)
+    msgLabel:SetText("Change Log:")
+    msgLabel:SetTextColor(1, 0.82, 0)
+    
+    -- Message frame (scrolling log)
+    local messageScrollFrame = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+    messageScrollFrame:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 10, 45)
+    messageScrollFrame:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, 45)
+    messageScrollFrame:SetHeight(MESSAGE_FRAME_HEIGHT - 20)
+    
+    local messageEditBox = CreateFrame("EditBox", nil, messageScrollFrame)
+    messageEditBox:SetMultiLine(true)
+    messageEditBox:SetFontObject(GameFontHighlightSmall)
+    messageEditBox:SetWidth(messageScrollFrame:GetWidth() - 20)
+    messageEditBox:SetAutoFocus(false)
+    messageEditBox:EnableMouse(false)
+    messageEditBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    messageScrollFrame:SetScrollChild(messageEditBox)
+    
+    -- Background for message area
+    local msgBg = frame:CreateTexture(nil, "BACKGROUND", nil, -1)
+    msgBg:SetPoint("TOPLEFT", messageScrollFrame, "TOPLEFT", -2, 2)
+    msgBg:SetPoint("BOTTOMRIGHT", messageScrollFrame, "BOTTOMRIGHT", 20, -2)
+    msgBg:SetColorTexture(0, 0, 0, 0.3)
+    
+    frame.messageScrollFrame = messageScrollFrame
+    frame.messageEditBox = messageEditBox
+    
+    -- Button row at bottom
+    local buttonY = 10
+    
+    -- Refresh button
+    local refreshButton = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    refreshButton:SetSize(80, 25)
+    refreshButton:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 15, buttonY)
+    refreshButton:SetText("Refresh")
+    refreshButton:SetScript("OnClick", function()
+        HA:RefreshRoster()
+    end)
+    frame.refreshButton = refreshButton
+    
+    -- Export button
+    local exportButton = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    exportButton:SetSize(80, 25)
+    exportButton:SetPoint("LEFT", refreshButton, "RIGHT", 10, 0)
+    exportButton:SetText("Export")
+    exportButton:SetScript("OnClick", function()
+        HA:ShowExportWindow()
+    end)
+    frame.exportButton = exportButton
+    
+    -- Export Log button
+    local exportLogButton = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    exportLogButton:SetSize(80, 25)
+    exportLogButton:SetPoint("LEFT", exportButton, "RIGHT", 10, 0)
+    exportLogButton:SetText("Export Log")
+    exportLogButton:SetScript("OnClick", function()
+        HA:ShowExportLogWindow()
+    end)
+    frame.exportLogButton = exportLogButton
+    
+    -- Clear Log button
+    local clearLogButton = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    clearLogButton:SetSize(80, 25)
+    clearLogButton:SetPoint("LEFT", exportLogButton, "RIGHT", 10, 0)
+    clearLogButton:SetText("Clear Log")
+    clearLogButton:SetScript("OnClick", function()
+        HousingAuthorityDB.messageLog = {}
+        HA:UpdateMessageFrame()
+    end)
+    frame.clearLogButton = clearLogButton
+    
+    -- Close button (already created by template)
+    frame.CloseButton:SetScript("OnClick", function()
+        frame:Hide()
+    end)
+    
+    -- Restore saved position
+    if HousingAuthorityDB.framePosition.point then
+        frame:ClearAllPoints()
+        frame:SetPoint(
+            HousingAuthorityDB.framePosition.point,
+            UIParent,
+            HousingAuthorityDB.framePosition.point,
+            HousingAuthorityDB.framePosition.x,
+            HousingAuthorityDB.framePosition.y
+        )
+    end
+    
+    return frame
+end
+
+-- Create export window
+function HA:ShowExportWindow()
+    if not self.exportFrame then
+        local frame = CreateFrame("Frame", "HousingAuthorityExportFrame", UIParent, "BasicFrameTemplateWithInset")
+        frame:SetSize(400, 350)
+        frame:SetPoint("CENTER", UIParent, "CENTER")
+        frame:SetMovable(true)
+        frame:EnableMouse(true)
+        frame:RegisterForDrag("LeftButton")
+        frame:SetScript("OnDragStart", frame.StartMoving)
+        frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
+        frame:SetFrameStrata("DIALOG")
+        
+        frame.title = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        frame.title:SetPoint("TOP", frame.TitleBg, "TOP", 0, -3)
+        frame.title:SetText("Export Roster")
+        
+        -- Instructions
+        local instructions = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        instructions:SetPoint("TOPLEFT", frame, "TOPLEFT", 15, -30)
+        instructions:SetText("Press Ctrl+C to copy:")
+        
+        -- Scroll frame with edit box
+        local scrollFrame = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+        scrollFrame:SetPoint("TOPLEFT", frame, "TOPLEFT", 15, -50)
+        scrollFrame:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -35, 45)
+        
+        local editBox = CreateFrame("EditBox", nil, scrollFrame)
+        editBox:SetMultiLine(true)
+        editBox:SetFontObject(GameFontHighlightSmall)
+        editBox:SetWidth(scrollFrame:GetWidth() - 20)
+        editBox:SetAutoFocus(false)
+        editBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+        scrollFrame:SetScrollChild(editBox)
+        frame.editBox = editBox
+        
+        -- Close button
+        local closeBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+        closeBtn:SetSize(80, 25)
+        closeBtn:SetPoint("BOTTOM", frame, "BOTTOM", 0, 10)
+        closeBtn:SetText("Close")
+        closeBtn:SetScript("OnClick", function() frame:Hide() end)
+        
+        self.exportFrame = frame
+    end
+    
+    -- Generate export text in format: #PLOT/SUBDIVISION-NAME=DATE
+    local exportText = ""
+    for _, plot in ipairs(allPlotData) do
+        local plotNum = tostring(plot.plotIndex or "?")
+        local subdivision = tostring(plot.subdivision or "0")
+        if plot.ownerName then
+            local scanDate = plot.moveInDate and date("%Y-%m-%d", plot.moveInDate) or ""
+            exportText = exportText .. string.format("#%s/%s-%s=%s\n", plotNum, subdivision, plot.ownerName, scanDate)
+        elseif HousingAuthorityDB.showEmptyPlots then
+            exportText = exportText .. string.format("#%s/%s-[Empty]=\n", plotNum, subdivision)
+        end
+    end
+    
+    self.exportFrame.editBox:SetText(exportText)
+    self.exportFrame.editBox:HighlightText()
+    self.exportFrame.editBox:SetFocus()
+    self.exportFrame:Show()
+end
+
+-- Create export log window
+function HA:ShowExportLogWindow()
+    if not self.exportLogFrame then
+        local frame = CreateFrame("Frame", "HousingAuthorityExportLogFrame", UIParent, "BasicFrameTemplateWithInset")
+        frame:SetSize(500, 400)
+        frame:SetPoint("CENTER", UIParent, "CENTER")
+        frame:SetMovable(true)
+        frame:EnableMouse(true)
+        frame:RegisterForDrag("LeftButton")
+        frame:SetScript("OnDragStart", frame.StartMoving)
+        frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
+        frame:SetFrameStrata("DIALOG")
+        
+        frame.title = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        frame.title:SetPoint("TOP", frame.TitleBg, "TOP", 0, -3)
+        frame.title:SetText("Export Change Log")
+        
+        -- Instructions
+        local instructions = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        instructions:SetPoint("TOPLEFT", frame, "TOPLEFT", 15, -30)
+        instructions:SetText("Press Ctrl+C to copy:")
+        
+        -- Scroll frame with edit box
+        local scrollFrame = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+        scrollFrame:SetPoint("TOPLEFT", frame, "TOPLEFT", 15, -50)
+        scrollFrame:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -35, 45)
+        
+        local editBox = CreateFrame("EditBox", nil, scrollFrame)
+        editBox:SetMultiLine(true)
+        editBox:SetFontObject(GameFontHighlightSmall)
+        editBox:SetWidth(scrollFrame:GetWidth() - 20)
+        editBox:SetAutoFocus(false)
+        editBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+        scrollFrame:SetScrollChild(editBox)
+        frame.editBox = editBox
+        
+        -- Close button
+        local closeBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+        closeBtn:SetSize(80, 25)
+        closeBtn:SetPoint("BOTTOM", frame, "BOTTOM", 0, 10)
+        closeBtn:SetText("Close")
+        closeBtn:SetScript("OnClick", function() frame:Hide() end)
+        
+        self.exportLogFrame = frame
+    end
+    
+    -- Generate export text from message log (strip color codes for clean export)
+    local exportText = ""
+    for _, msg in ipairs(HousingAuthorityDB.messageLog) do
+        -- Strip WoW color codes |cXXXXXXXX and |r
+        local cleanMsg = msg:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+        exportText = exportText .. cleanMsg .. "\n"
+    end
+    
+    if exportText == "" then
+        exportText = "(No changes logged yet)"
+    end
+    
+    self.exportLogFrame.editBox:SetText(exportText)
+    self.exportLogFrame.editBox:HighlightText()
+    self.exportLogFrame.editBox:SetFocus()
+    self.exportLogFrame:Show()
+end
+
+-- Create roster entry widgets (table row style)
+local rosterEntries = {}
+
+local function ClearRosterEntries()
+    for _, entry in ipairs(rosterEntries) do
+        entry:Hide()
+    end
+end
+
+-- Format move-in date for display
+local function FormatMoveInDate(timestamp)
+    if not timestamp then return "" end
+    return date("%Y-%m-%d", timestamp)
+end
+
+local function CreateRosterEntry(index, data, yOffset)
+    local entry = rosterEntries[index]
+    
+    if not entry then
+        entry = CreateFrame("Button", nil, HA.mainFrame.scrollChild)
+        entry:SetSize(HA.mainFrame.scrollChild:GetWidth() - 10, ROW_HEIGHT)
+        entry:EnableMouse(true)
+        entry:RegisterForClicks("AnyUp")
+        
+        -- Background (alternating colors)
+        entry.bg = entry:CreateTexture(nil, "BACKGROUND")
+        entry.bg:SetAllPoints()
+        
+        -- Plot/Subdivision (e.g., "12 / A" or just "12")
+        entry.plotInfo = entry:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        entry.plotInfo:SetPoint("LEFT", entry, "LEFT", 5, 0)
+        entry.plotInfo:SetWidth(COLUMN_WIDTHS[1] - 5)
+        entry.plotInfo:SetJustifyH("LEFT")
+        
+        -- Character name
+        entry.name = entry:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        entry.name:SetPoint("LEFT", entry, "LEFT", COLUMN_WIDTHS[1], 0)
+        entry.name:SetWidth(COLUMN_WIDTHS[2] - 5)
+        entry.name:SetJustifyH("LEFT")
+        
+        -- Move-in date
+        entry.moveDate = entry:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        entry.moveDate:SetPoint("LEFT", entry, "LEFT", COLUMN_WIDTHS[1] + COLUMN_WIDTHS[2], 0)
+        entry.moveDate:SetWidth(COLUMN_WIDTHS[3] - 5)
+        entry.moveDate:SetJustifyH("LEFT")
+        
+        -- Hover highlight
+        entry:SetScript("OnEnter", function(self)
+            if self.data and self.data.ownerName then
+                self.bg:SetColorTexture(0.3, 0.3, 0.5, 0.5)
+            end
+        end)
+        entry:SetScript("OnLeave", function(self)
+            local alpha = (self.rowIndex % 2 == 0) and 0.1 or 0.2
+            if self.data and not self.data.ownerName then
+                self.bg:SetColorTexture(0.2, 0.2, 0.2, alpha)
+            else
+                self.bg:SetColorTexture(0.1, 0.1, 0.1, alpha)
+            end
+        end)
+        
+        rosterEntries[index] = entry
+    end
+    
+    entry:SetPoint("TOPLEFT", HA.mainFrame.scrollChild, "TOPLEFT", 0, -yOffset)
+    entry.rowIndex = index
+    entry.data = data
+    entry:Show()
+    
+    -- Alternating row colors
+    local alpha = (index % 2 == 0) and 0.1 or 0.2
+    
+    if data then
+        -- Plot/Subdivision display (e.g., "12 / A" or just "12")
+        local plotText = tostring(data.plotIndex or "?")
+        if data.subdivision and data.subdivision ~= "" then
+            plotText = plotText .. " / " .. data.subdivision
+        end
+        entry.plotInfo:SetText(plotText)
+        
+        if data.ownerName then
+            -- Has owner
+            local nameText = data.ownerName
+            
+            -- Add class color if available
+            if data.classID then
+                local classInfo = C_CreatureInfo.GetClassInfo(data.classID)
+                if classInfo then
+                    local classColor = RAID_CLASS_COLORS[classInfo.classFile]
+                    if classColor then
+                        nameText = classColor:WrapTextInColorCode(nameText)
+                    end
+                end
+            end
+            entry.name:SetText(nameText)
+            
+            -- Move-in date
+            entry.moveDate:SetText(FormatMoveInDate(data.moveInDate))
+            
+            entry.bg:SetColorTexture(0.1, 0.1, 0.1, alpha)
+            
+            -- Right-click handler
+            entry:SetScript("OnClick", function(self, button)
+                if button == "RightButton" and self.data and self.data.ownerName then
+                    ShowPlayerDropdown(self.data.ownerName, self.data.plotIndex)
+                end
+            end)
+        else
+            -- Empty plot
+            entry.name:SetText("|cff666666[Empty]|r")
+            entry.moveDate:SetText("")
+            entry.bg:SetColorTexture(0.2, 0.2, 0.2, alpha)
+            entry:SetScript("OnClick", nil)
+        end
+    end
+    
+    return entry
+end
+
+-- Update the roster display
+function HA:UpdateRosterDisplay()
+    ClearRosterEntries()
+    
+    local displayData = {}
+    
+    if HousingAuthorityDB.showEmptyPlots then
+        -- Show all plots
+        displayData = allPlotData
+    else
+        -- Show only occupied plots
+        for _, plot in ipairs(allPlotData) do
+            if plot.ownerName then
+                table.insert(displayData, plot)
+            end
+        end
+    end
+    
+    if #displayData == 0 then
+        if HA.mainFrame then
+            HA.mainFrame.infoText:SetText("No neighborhood roster data available.\nJoin a guild neighborhood to see roster.")
+        end
+        return
+    end
+    
+    -- Count occupied plots
+    local occupiedCount = 0
+    for _, plot in ipairs(allPlotData) do
+        if plot.ownerName then
+            occupiedCount = occupiedCount + 1
+        end
+    end
+    
+    -- Update neighborhood info
+    local infoText = ""
+    if neighborhoodInfo.name then
+        infoText = string.format("|cffffd100%s|r", neighborhoodInfo.name)
+    end
+    if neighborhoodInfo.locationName then
+        infoText = infoText .. string.format(" - %s", neighborhoodInfo.locationName)
+    end
+    infoText = infoText .. string.format("  |cff888888(%d/%d plots)|r", occupiedCount, #allPlotData)
+    
+    if HA.mainFrame then
+        HA.mainFrame.infoText:SetText(infoText)
+    end
+    
+    -- Create roster entries
+    local yOffset = 0
+    for i, data in ipairs(displayData) do
+        CreateRosterEntry(i, data, yOffset)
+        yOffset = yOffset + ROW_HEIGHT
+    end
+    
+    -- Update scroll child height
+    local totalHeight = #displayData * ROW_HEIGHT
+    HA.mainFrame.scrollChild:SetHeight(math.max(totalHeight, HA.mainFrame.scrollFrame:GetHeight()))
+end
+
+-- Request roster data from server
+function HA:RefreshRoster()
+    DebugPrint("RefreshRoster called")
+    
+    if not C_HousingNeighborhood then
+        ErrorPrint("Housing Neighborhood API not available")
+        return
+    end
+    
+    DebugPrint("Requesting neighborhood info...")
+    
+    -- Request neighborhood info
+    local success1, err1 = pcall(function()
+        C_HousingNeighborhood.RequestNeighborhoodInfo()
+    end)
+    DebugPrint("RequestNeighborhoodInfo:", success1 and "OK" or ("FAILED: " .. tostring(err1)))
+    
+    -- Request roster (this should trigger UPDATE_BULLETIN_BOARD_ROSTER event)
+    local success2, err2 = pcall(function()
+        C_HousingNeighborhood.RequestNeighborhoodRoster()
+    end)
+    DebugPrint("RequestNeighborhoodRoster:", success2 and "OK" or ("FAILED: " .. tostring(err2)))
+    
+    -- Process data after delay
+    C_Timer.After(0.5, function()
+        DebugPrint("Timer fired, calling ProcessRosterData")
+        HA:ProcessRosterData()
+    end)
+end
+
+-- Bulletin board roster data (from last bulletin board interaction)
+local bulletinBoardRoster = {}
+
+-- Process roster data from event
+function HA:ProcessRosterData()
+    DebugPrint("ProcessRosterData called")
+    rosterData = {}
+    allPlotData = {}
+    
+    -- Check if API is available
+    if not C_HousingNeighborhood then
+        ErrorPrint("C_HousingNeighborhood API not available")
+        return
+    end
+    
+    -- Get neighborhoodGUID - this is the primary key for all storage
+    local neighborhoodGUID = nil
+    local neighborhoodName = nil
+    
+    if C_HousingNeighborhood.GetCornerstoneNeighborhoodInfo then
+        local success, info = pcall(function()
+            return C_HousingNeighborhood.GetCornerstoneNeighborhoodInfo()
+        end)
+        DebugPrint("GetCornerstoneNeighborhoodInfo success:", success, "info:", info and "yes" or "nil")
+        if success and info then
+            -- Dump ALL fields to find the right one
+            DebugPrint("Dumping all info fields:")
+            for k, v in pairs(info) do
+                DebugPrint("  ", k, "=", tostring(v), "(", type(v), ")")
+            end
+            
+            -- Try various possible field names for GUID
+            neighborhoodGUID = info.neighborhoodGUID or info.guid or info.GUID or info.id or info.neighborhoodID
+            neighborhoodName = info.neighborhoodName or info.name
+            
+            if neighborhoodGUID then
+                DebugPrint("Found neighborhoodGUID:", neighborhoodGUID)
+                currentNeighborhoodID = neighborhoodGUID
+            else
+                -- Use neighborhood name as fallback key if no GUID
+                if neighborhoodName then
+                    DebugPrint("No GUID found, using name as key:", neighborhoodName)
+                    neighborhoodGUID = "name:" .. neighborhoodName
+                    currentNeighborhoodID = neighborhoodGUID
+                end
+            end
+        elseif not success then
+            ErrorPrint("GetCornerstoneNeighborhoodInfo failed:", info)
+        end
+    else
+        ErrorPrint("GetCornerstoneNeighborhoodInfo function not available")
+    end
+    
+    if not neighborhoodGUID then
+        DebugPrint("No neighborhoodGUID available - this is normal if not in a neighborhood")
+        -- Don't return early - still update display to show empty state
+        self:UpdateRosterDisplay()
+        return
+    end
+    
+    DebugPrint("Processing neighborhood:", neighborhoodGUID)
+    
+    -- LOAD saved plot data to get move-in dates and subdivisions
+    local savedPlotsData = GetSavedPlots(neighborhoodGUID)
+    
+    -- LOAD cached roster data (persists bulletin board info across reloads)
+    local cachedResidents = {}
+    local cachedCount = 0
+    if HousingAuthorityDB.cachedRoster and HousingAuthorityDB.cachedRoster[neighborhoodGUID] then
+        local cached = HousingAuthorityDB.cachedRoster[neighborhoodGUID]
+        if cached.residents then
+            -- Build lookup by plotID
+            for playerGUID, data in pairs(cached.residents) do
+                if data.plotID then
+                    cachedResidents[data.plotID] = data
+                    cachedCount = cachedCount + 1
+                end
+            end
+            DebugPrint("Loaded", cachedCount, "cached residents")
+        end
+    end
+    
+    -- Build resident info from bulletin board roster (fresh data if available)
+    local plotResidentInfo = {}
+    
+    -- Build a lookup from bulletin board roster for subdivision info
+    local subdivisionLookup = {}
+    if bulletinBoardRoster and #bulletinBoardRoster > 0 then
+        DebugPrint("bulletinBoardRoster has", #bulletinBoardRoster, "entries")
+        for _, entry in ipairs(bulletinBoardRoster) do
+            if type(entry) == "table" then
+                -- Try multiple keys for subdivision
+                local subdivision = entry.subdivision or entry.subdivisionName or entry.subdivisionID
+                if subdivision ~= nil then
+                    subdivision = tostring(subdivision)
+                end
+                
+                if entry.plotID then
+                    subdivisionLookup[entry.plotID] = subdivision
+                    -- Also store the full entry for resident info
+                    plotResidentInfo[entry.plotID] = entry
+                end
+                if entry.residentName then
+                    subdivisionLookup["name:" .. entry.residentName] = subdivision
+                end
+            end
+        end
+    end
+    
+    -- FALLBACK: Use cached roster if bulletin board roster is empty
+    if #bulletinBoardRoster == 0 and next(cachedResidents) then
+        DebugPrint("Using cached roster as fallback")
+        for plotID, data in pairs(cachedResidents) do
+            if data.subdivision ~= nil then
+                subdivisionLookup[plotID] = tostring(data.subdivision)
+            end
+            if data.residentName then
+                subdivisionLookup["name:" .. data.residentName] = data.subdivision and tostring(data.subdivision) or ""
+                plotResidentInfo[plotID] = data
+            end
+        end
+    end
+    
+    -- Get map data (contains all plots)
+    if C_HousingNeighborhood and C_HousingNeighborhood.GetNeighborhoodMapData then
+        local success, mapData = pcall(function()
+            return C_HousingNeighborhood.GetNeighborhoodMapData()
+        end)
+        
+        if success and mapData then
+            DebugPrint("GetNeighborhoodMapData: count=", #mapData)
+            
+            for i, plot in ipairs(mapData) do
+                local plotName = ""
+                local ownerName = nil
+                local ownerGUID = nil
+                local classID = nil
+                local subdivision = nil
+                
+                -- Try to get plot name
+                if C_HousingNeighborhood.GetNeighborhoodPlotName and plot.plotID then
+                    local nameSuccess, name = pcall(function()
+                        return C_HousingNeighborhood.GetNeighborhoodPlotName(plot.plotID)
+                    end)
+                    if nameSuccess and name then
+                        plotName = name
+                    end
+                end
+                plotName = plot.plotName or plotName or ""
+                
+                -- Get owner info - PREFER bulletin board/cached roster data as it shows the guild member
+                -- The map data ownerName can show the original plot claimer which may be a different character
+                local residentInfo = plotResidentInfo[plot.plotID]
+                if residentInfo and residentInfo.residentName then
+                    -- Use bulletin board/cached data - this is the actual guild member
+                    ownerName = residentInfo.residentName
+                    classID = residentInfo.classID or residentInfo.classId
+                    subdivision = residentInfo.subdivision or residentInfo.subdivisionName
+                    DebugPrint("Using roster data for plot", plot.plotID, ":", ownerName)
+                else
+                    -- Fall back to map data
+                    ownerName = plot.ownerName or plot.residentName or plot.playerName
+                    classID = plot.classID or plot.classId
+                end
+                
+                -- Get subdivision - check multiple possible sources
+                if subdivision == nil then
+                    -- First try direct fields on the plot
+                    if plot.subdivision ~= nil then
+                        subdivision = tostring(plot.subdivision)
+                    elseif plot.subdivisionName ~= nil then
+                        subdivision = tostring(plot.subdivisionName)
+                    elseif plot.subdivisionID ~= nil then
+                        subdivision = tostring(plot.subdivisionID)
+                    elseif plot.subdivisionIndex ~= nil then
+                        subdivision = tostring(plot.subdivisionIndex)
+                    end
+                end
+                
+                -- If still nil, check bulletin board lookup by plotID
+                if subdivision == nil and plot.plotID and subdivisionLookup[plot.plotID] then
+                    subdivision = subdivisionLookup[plot.plotID]
+                end
+                
+                -- If still nil, check by owner name
+                if subdivision == nil and ownerName and subdivisionLookup["name:" .. ownerName] then
+                    subdivision = subdivisionLookup["name:" .. ownerName]
+                end
+                
+                -- FALLBACK: Load subdivision from saved plot data (persists across reloads)
+                if (subdivision == nil or subdivision == "") and savedPlotsData then
+                    -- Try to find this plot in saved data by plotID
+                    for savedPlotKey, savedPlot in pairs(savedPlotsData) do
+                        if savedPlot.plotID == plot.plotID and savedPlot.subdivision and savedPlot.subdivision ~= "" then
+                            subdivision = savedPlot.subdivision
+                            DebugPrint("Loaded subdivision from saved data for plot", plot.plotID, ":", subdivision)
+                            break
+                        end
+                    end
+                end
+                
+                -- Default to empty string if still nil
+                subdivision = subdivision or ""
+                
+                -- Look up move-in date from saved data
+                local moveInDate = nil
+                if savedPlotsData and ownerName then
+                    local plotKey = GetPlotKey(plot.plotID or i, subdivision)
+                    local savedPlot = savedPlotsData[plotKey]
+                    if savedPlot and savedPlot.ownerName == ownerName then
+                        moveInDate = savedPlot.moveInDate
+                    end
+                end
+                
+                local plotInfo = {
+                    plotIndex = plot.plotID or i,
+                    ownerName = ownerName,
+                    classID = classID,
+                    isAvailable = not ownerName,
+                    subdivision = subdivision,
+                    moveInDate = moveInDate
+                }
+                
+                table.insert(allPlotData, plotInfo)
+                
+                if ownerName then
+                    table.insert(rosterData, plotInfo)
+                end
+            end
+        end
+    end
+    
+    DebugPrint("=== MAP DATA LOOP COMPLETE === allPlotData:", #allPlotData)
+    
+    -- Sort by subdivision first, then by plot index
+    DebugPrint("About to sort...")
+    local sortSuccess, sortErr = pcall(function()
+        table.sort(allPlotData, function(a, b)
+            -- Defensive nil checks
+            if not a and not b then return false end
+            if not a then return true end
+            if not b then return false end
+            
+            -- Convert subdivision to string for consistent comparison
+            local subA = tostring(a.subdivision or "")
+            local subB = tostring(b.subdivision or "")
+            if subA ~= subB then
+                return subA < subB
+            end
+            return (tonumber(a.plotIndex) or 0) < (tonumber(b.plotIndex) or 0)
+        end)
+    end)
+    if not sortSuccess then
+        ErrorPrint("Sort failed:", sortErr)
+    end
+    DebugPrint("Sort complete")
+    
+    -- Get neighborhood name
+    DebugPrint("Getting neighborhood name...")
+    if C_HousingNeighborhood and C_HousingNeighborhood.GetNeighborhoodName then
+        local success, name = pcall(function()
+            return C_HousingNeighborhood.GetNeighborhoodName()
+        end)
+        if success and name then
+            neighborhoodInfo.name = name
+        end
+    end
+    DebugPrint("Got name:", neighborhoodInfo.name or "nil")
+    
+    -- Get cornerstone neighborhood info (for neighborhood name/location)
+    DebugPrint("Getting cornerstone info...")
+    if C_HousingNeighborhood and C_HousingNeighborhood.GetCornerstoneNeighborhoodInfo then
+        local success, info = pcall(function()
+            return C_HousingNeighborhood.GetCornerstoneNeighborhoodInfo()
+        end)
+        if success and info then
+            neighborhoodInfo.name = info.neighborhoodName or neighborhoodInfo.name
+            neighborhoodInfo.ownerName = info.ownerName
+            neighborhoodInfo.locationName = info.locationName
+        end
+    end
+    DebugPrint("Cornerstone info done")
+    
+    neighborhoodInfo.numMembers = #rosterData
+    DebugPrint("Set numMembers:", neighborhoodInfo.numMembers)
+    -- Update dropdown text with current neighborhood name
+    if HA.mainFrame and HA.mainFrame.neighborhoodDropdown and neighborhoodInfo.name then
+        UIDropDownMenu_SetText(HA.mainFrame.neighborhoodDropdown, neighborhoodInfo.name)
+    end
+    
+    DebugPrint("=== REACHING COMPARISON SECTION ===")
+    DebugPrint("neighborhoodGUID at comparison:", neighborhoodGUID or "NIL")
+    DebugPrint("allPlotData count at comparison:", #allPlotData)
+    
+    -- Compare with saved data and detect changes (using keyed format)
+    DebugPrint("Checking for changes. neighborhoodGUID:", neighborhoodGUID or "nil", "allPlotData count:", #allPlotData)
+    
+    if neighborhoodGUID and #allPlotData > 0 then
+        local oldPlots = GetSavedPlots(neighborhoodGUID)
+        DebugPrint("Old plots found:", oldPlots and "yes" or "nil")
+        
+        if oldPlots then
+            local oldCount = 0
+            for _ in pairs(oldPlots) do oldCount = oldCount + 1 end
+            DebugPrint("Old plots count:", oldCount)
+        end
+        
+        -- Build new keyed plot data for comparison
+        local newPlotsKeyed = {}
+        for _, plot in ipairs(allPlotData) do
+            local plotKey = GetPlotKey(plot.plotIndex, plot.subdivision)
+            newPlotsKeyed[plotKey] = {
+                plotID = plot.plotIndex,
+                ownerName = plot.ownerName,
+                subdivision = plot.subdivision
+            }
+        end
+        
+        local newCount = 0
+        for _ in pairs(newPlotsKeyed) do newCount = newCount + 1 end
+        DebugPrint("New plots count:", newCount)
+        
+        -- Compare and log changes
+        if oldPlots then
+            DebugPrint("Comparing plots...")
+            -- Debug: Show a few entries from old and new for comparison
+            local debugCount = 0
+            for plotKey, oldPlot in pairs(oldPlots) do
+                local newPlot = newPlotsKeyed[plotKey]
+                if debugCount < 5 then
+                    DebugPrint("  OLD[" .. plotKey .. "]:", oldPlot.ownerName or "nil")
+                    DebugPrint("  NEW[" .. plotKey .. "]:", newPlot and newPlot.ownerName or "nil/missing")
+                    debugCount = debugCount + 1
+                end
+            end
+            ComparePlots(oldPlots, newPlotsKeyed, neighborhoodInfo.name, neighborhoodGUID)
+        else
+            DebugPrint("No old plots to compare - first time save")
+        end
+        
+        -- Save current data
+        DebugPrint("Saving plot data for:", neighborhoodGUID)
+        SavePlotData(neighborhoodGUID, allPlotData, neighborhoodInfo.name)
+        DebugPrint("Plot data saved")
+    else
+        DebugPrint("Skipping save/compare - neighborhoodGUID:", neighborhoodGUID or "nil", "plotCount:", #allPlotData)
+    end
+    
+    self:UpdateRosterDisplay()
+end
+
+-- Process bulletin board roster data from event
+-- This is the KEY event - only fires when you interact with the bulletin board
+function HA:ProcessBulletinBoardRoster(...)
+    local args = {...}
+    DebugPrint("ProcessBulletinBoardRoster called, arg count:", #args)
+    
+    -- Debug: dump args
+    for i, arg in ipairs(args) do
+        DebugPrint("  Arg", i, "type:", type(arg))
+        if type(arg) == "table" then
+            DebugPrint("    Table length:", #arg)
+            if arg[1] then
+                DebugPrint("    First element type:", type(arg[1]))
+            end
+        end
+    end
+    
+    local rosterArray = nil
+    
+    -- Arg 1 is neighborhood info, Arg 2 is roster array
+    if #args >= 2 and type(args[2]) == "table" then
+        rosterArray = args[2]
+        DebugPrint("Using arg 2 as roster array")
+    elseif #args >= 1 and type(args[1]) == "table" then
+        -- Maybe the roster is in arg 1
+        if args[1][1] and type(args[1][1]) == "table" then
+            rosterArray = args[1]
+            DebugPrint("Using arg 1 as roster array (nested)")
+        end
+    end
+    
+    if rosterArray and #rosterArray > 0 then
+        bulletinBoardRoster = rosterArray
+        DebugPrint("Got roster with", #rosterArray, "entries")
+        
+        -- Dump first entry to see structure
+        if rosterArray[1] then
+            DebugPrint("First roster entry fields:")
+            for k, v in pairs(rosterArray[1]) do
+                DebugPrint("  ", k, "=", tostring(v), "(", type(v), ")")
+            end
+        end
+        
+        -- Get neighborhood info for caching
+        local neighborhoodGUID = nil
+        local neighborhoodName = nil
+        if C_HousingNeighborhood and C_HousingNeighborhood.GetCornerstoneNeighborhoodInfo then
+            local success, info = pcall(function()
+                return C_HousingNeighborhood.GetCornerstoneNeighborhoodInfo()
+            end)
+            if success and info then
+                neighborhoodGUID = info.neighborhoodGUID or info.guid or info.GUID or info.id or info.neighborhoodID
+                neighborhoodName = info.neighborhoodName or info.name
+                
+                -- Fallback to name if no GUID
+                if not neighborhoodGUID and neighborhoodName then
+                    neighborhoodGUID = "name:" .. neighborhoodName
+                end
+            end
+        end
+        
+        -- Cache the roster data to SavedVariables (persists across reloads)
+        if neighborhoodGUID then
+            DebugPrint("Caching roster for:", neighborhoodGUID)
+            HousingAuthorityDB.cachedRoster = HousingAuthorityDB.cachedRoster or {}
+            HousingAuthorityDB.cachedRoster[neighborhoodGUID] = {
+                residents = {},
+                lastUpdate = time()
+            }
+            
+            -- Store each resident by their playerGUID
+            for _, entry in ipairs(rosterArray) do
+                if type(entry) == "table" then
+                    local playerKey = entry.playerGUID or entry.guid or ("plot:" .. tostring(entry.plotID))
+                    HousingAuthorityDB.cachedRoster[neighborhoodGUID].residents[playerKey] = {
+                        residentName = entry.residentName or entry.name,
+                        plotID = entry.plotID,
+                        subdivision = entry.subdivision,
+                        residentType = entry.residentType,
+                        isOnline = entry.isOnline
+                    }
+                end
+            end
+            DebugPrint("Cached", #rosterArray, "residents to SavedVars for", neighborhoodGUID)
+        else
+            DebugPrint("WARNING: Could not determine neighborhoodGUID for caching")
+        end
+    end
+    
+    -- Refresh our display with updated data
+    self:ProcessRosterData()
+end
+
+-- Event handler
+local eventFrame = CreateFrame("Frame")
+eventFrame:RegisterEvent("ADDON_LOADED")
+eventFrame:RegisterEvent("PLAYER_LOGIN")
+eventFrame:RegisterEvent("NEIGHBORHOOD_LIST_UPDATED")
+eventFrame:RegisterEvent("NEIGHBORHOOD_INFO_UPDATED")
+eventFrame:RegisterEvent("NEIGHBORHOOD_MAP_DATA_UPDATED")
+eventFrame:RegisterEvent("UPDATE_BULLETIN_BOARD_ROSTER")
+
+eventFrame:SetScript("OnEvent", function(self, event, ...)
+    DebugPrint("Event fired:", event)
+    
+    if event == "ADDON_LOADED" then
+        local addonName = ...
+        if addonName == ADDON_NAME then
+            DebugPrint("Housing Authority addon loading...")
+            HA.mainFrame = CreateMainFrame()
+            DebugPrint("Main frame created")
+            print("|cff00ff00Housing Authority|r loaded. Type |cffffffff/ha|r to open the neighborhood roster.")
+        end
+    elseif event == "PLAYER_LOGIN" then
+        DebugPrint("Player login, scheduling refresh in 2 seconds")
+        C_Timer.After(2, function()
+            DebugPrint("Post-login timer fired")
+            if C_HousingNeighborhood then
+                DebugPrint("C_HousingNeighborhood is available")
+                HA:RefreshRoster()
+            else
+                ErrorPrint("C_HousingNeighborhood NOT available at login")
+            end
+        end)
+    elseif event == "UPDATE_BULLETIN_BOARD_ROSTER" then
+        DebugPrint("Bulletin board roster event received")
+        HA:ProcessBulletinBoardRoster(...)
+    elseif event == "NEIGHBORHOOD_MAP_DATA_UPDATED" then
+        DebugPrint("Map data updated event")
+        HA:ProcessRosterData()
+    elseif event == "NEIGHBORHOOD_LIST_UPDATED" then
+        DebugPrint("Neighborhood list updated event")
+        HA:ProcessRosterData()
+    elseif event == "NEIGHBORHOOD_INFO_UPDATED" then
+        DebugPrint("Neighborhood info updated event")
+        if C_HousingNeighborhood then
+            HA:UpdateRosterDisplay()
+        end
+    end
+end)
+
+-- Slash commands
+SLASH_HOUSINGAUTHORITY1 = "/ha"
+SLASH_HOUSINGAUTHORITY2 = "/housingauthority"
+SLASH_HOUSINGAUTHORITY3 = "/neighborhood"
+
+SlashCmdList["HOUSINGAUTHORITY"] = function(msg)
+    local cmd = msg:lower():trim()
+    
+    if cmd == "debugon" then
+        DEBUG_MODE = true
+        print("|cff00ff00[HA]|r Debug mode enabled")
+        return
+    end
+    
+    if cmd == "debugoff" then
+        DEBUG_MODE = false
+        print("|cff00ff00[HA]|r Debug mode disabled")
+        return
+    end
+    
+    if cmd == "debug" then
+        -- Debug: dump raw data structure
+        print("|cff00ff00[HA Debug]|r Dumping first plot from map data...")
+        if C_HousingNeighborhood and C_HousingNeighborhood.GetNeighborhoodMapData then
+            local success, mapData = pcall(function()
+                return C_HousingNeighborhood.GetNeighborhoodMapData()
+            end)
+            if success and mapData and mapData[1] then
+                print("Map data plot fields:")
+                for k, v in pairs(mapData[1]) do
+                    print(string.format("  %s = %s (%s)", tostring(k), tostring(v), type(v)))
+                end
+            else
+                print("No map data available")
+            end
+        end
+        
+        print("|cff00ff00[HA Debug]|r Bulletin board roster entry...")
+        if bulletinBoardRoster and bulletinBoardRoster[1] then
+            print("Bulletin roster fields:")
+            for k, v in pairs(bulletinBoardRoster[1]) do
+                print(string.format("  %s = %s (%s)", tostring(k), tostring(v), type(v)))
+            end
+        else
+            print("No bulletin board roster data")
+        end
+        
+        print("|cff00ff00[HA Debug]|r Saved data status:")
+        print("  currentNeighborhoodID:", currentNeighborhoodID or "nil")
+        
+        -- Count saved plots
+        local savedCount = 0
+        for guid, data in pairs(HousingAuthorityDB.savedPlots or {}) do
+            savedCount = savedCount + 1
+            print("  savedPlots[" .. guid .. "]:", data.name or "unnamed", "plots:", data.plots and "yes" or "nil")
+        end
+        print("  Total saved neighborhoods:", savedCount)
+        
+        -- Count cached roster
+        local cachedCount = 0
+        for guid, data in pairs(HousingAuthorityDB.cachedRoster or {}) do
+            cachedCount = cachedCount + 1
+            local resCount = 0
+            if data.residents then
+                for _ in pairs(data.residents) do resCount = resCount + 1 end
+            end
+            print("  cachedRoster[" .. guid .. "]:", resCount, "residents")
+        end
+        print("  Total cached neighborhoods:", cachedCount)
+        
+        return
+    end
+    
+    if HA.mainFrame then
+        if HA.mainFrame:IsShown() then
+            HA.mainFrame:Hide()
+        else
+            HA.mainFrame:Show()
+            HA:UpdateMessageFrame()  -- Load saved change log
+            HA:RefreshRoster()
+        end
+    end
+end
+
+-- Public API
+function HA:ToggleFrame()
+    if self.mainFrame then
+        if self.mainFrame:IsShown() then
+            self.mainFrame:Hide()
+        else
+            self.mainFrame:Show()
+            self:UpdateMessageFrame()  -- Load saved change log
+            self:RefreshRoster()
+        end
+    end
+end
+
+function HA:IsFrameShown()
+    return self.mainFrame and self.mainFrame:IsShown()
+end
+
+-- Neighborhood logging management
+function HA:HideNeighborhoodFromLog(neighborhoodID)
+    if neighborhoodID then
+        HousingAuthorityDB.hiddenNeighborhoods[neighborhoodID] = true
+        print("|cff00ff00Housing Authority:|r Neighborhood hidden from logging.")
+    end
+end
+
+function HA:ShowNeighborhoodInLog(neighborhoodID)
+    if neighborhoodID then
+        HousingAuthorityDB.hiddenNeighborhoods[neighborhoodID] = nil
+        print("|cff00ff00Housing Authority:|r Neighborhood will now be logged.")
+    end
+end
+
+function HA:IsNeighborhoodHidden(neighborhoodID)
+    return neighborhoodID and HousingAuthorityDB.hiddenNeighborhoods[neighborhoodID] or false
+end
+
+function HA:ToggleCurrentNeighborhoodLogging()
+    if currentNeighborhoodID then
+        if HousingAuthorityDB.hiddenNeighborhoods[currentNeighborhoodID] then
+            self:ShowNeighborhoodInLog(currentNeighborhoodID)
+        else
+            self:HideNeighborhoodFromLog(currentNeighborhoodID)
+        end
+    else
+        print("|cffff0000Housing Authority:|r No neighborhood currently selected.")
+    end
+end
+
+function HA:SetLogToChat(enabled)
+    HousingAuthorityDB.logToChat = enabled
+    print("|cff00ff00Housing Authority:|r Chat logging " .. (enabled and "enabled" or "disabled") .. ".")
+end
+
+function HA:GetChangeLog()
+    return HousingAuthorityDB.messageLog
+end
+
+function HA:ClearChangeLog()
+    HousingAuthorityDB.messageLog = {}
+    self:UpdateMessageFrame()
+end
+
+function HA:GetSavedNeighborhoods()
+    local neighborhoods = {}
+    for id, data in pairs(HousingAuthorityDB.savedPlots) do
+        table.insert(neighborhoods, {
+            id = id,
+            name = data.name or "Unknown",
+            lastUpdate = data.lastUpdate,
+            isHidden = HousingAuthorityDB.hiddenNeighborhoods[id] or false
+        })
+    end
+    return neighborhoods
+end

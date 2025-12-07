@@ -1,0 +1,11 @@
+## Interface: 110007
+## Title: Housing Authority
+## Notes: Displays the roster of players in your guild neighborhood
+## Author: YourName
+## Version: 1.0.0
+## SavedVariables: HousingAuthorityDB
+
+core.lua
+window.lua
+events.lua
+hooks.lua
